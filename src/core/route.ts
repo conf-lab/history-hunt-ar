@@ -42,6 +42,7 @@ export const cardUrl = (id: string, base = OFFICIAL_BASE) => `${base}#/c/${id}`;
 
 export type Route =
   | { name: 'home' }
+  | { name: 'hunt' }
   | { name: 'scan' }
   | { name: 'number' }
   | { name: 'card'; id: string }
@@ -61,6 +62,8 @@ export function parseHash(hash: string): Route {
   const [a, b] = parts;
   const id = b && /^\d-\d\d$/.test(b) ? b : null;
   switch (a) {
+    case 'hunt':
+      return { name: 'hunt' };
     case 'scan':
       return { name: 'scan' };
     case 'number':

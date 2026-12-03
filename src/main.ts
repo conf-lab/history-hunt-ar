@@ -10,6 +10,8 @@ import { button, el, link, toast } from './dom';
 import { runAR, webxrSupported } from './ar/session';
 import { startScanner, stopScanner } from './scanner';
 import { applyUpdate, precacheAll, registerOffline, updateWaiting } from './offline';
+import { CAMERA_CONSTRAINTS, MediaBusyError, endWithin, getCamera, media, requestXRSession, stopStream } from './media';
+import { Hunt, type ExitReason } from './hunt/game';
 
 const app = document.getElementById('app')!;
 const IDS = ALL_ITEMS.map((i) => i.id);
@@ -52,7 +54,7 @@ window.addEventListener('storage', (e) => {
   if (store.generation !== before) {
     // 다른 탭에서 초기화: 열려 있던 문제·확인 화면은 무효
     toast('선생님이 기록을 초기화했어요. 처음부터 다시 시작해요.', 6);
-    if (current.name === 'quiz' || current.name === 'backup') go('#/');
+    if (current.name === 'quiz' || current.name === 'backup' || current.name === 'hunt') go('#/');
     else render();
     return;
   }
@@ -110,6 +112,8 @@ function render() {
   switch (r.name) {
     case 'home':
       return home();
+    case 'hunt':
+      return huntScreen();
     case 'scan':
       return scan();
     case 'number':
@@ -169,8 +173,8 @@ function home() {
     el(
       'div',
       { class: 'stack' },
-      button('📷 카드 찾기', () => go('#/scan'), 'primary big'),
-      button('카드 번호로 입력', () => go('#/number'), 'big'),
+      button('🔍 역사 조각 찾기', () => go('#/hunt'), 'primary big'),
+      el('p', { class: 'muted' }, '태블릿 카메라로 교실을 둘러보며 화면 속 역사 조각을 찾고, 문제를 맞혀 도감에 기록해요.'),
       el(
         'div',
         { class: 'panel stack' },
@@ -184,7 +188,274 @@ function home() {
   );
 }
 
-// ---------- 카드 찾기 ----------
+// ---------- 역사 조각 찾기(탐험, 설계 10장) ----------
+const HUNT_KEY = 'history-hunt-ar:hunt';
+interface HuntSettings {
+  lessons?: string[];
+  walk?: boolean;
+  walkAllowed?: boolean;
+}
+function huntSettings(): HuntSettings {
+  try {
+    const v = JSON.parse(localStorage.getItem(HUNT_KEY) ?? '{}') as HuntSettings | null;
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+function saveHuntSettings(v: HuntSettings) {
+  try {
+    localStorage.setItem(HUNT_KEY, JSON.stringify(v));
+  } catch {
+    // 설정은 못 남겨도 탐험은 된다.
+  }
+}
+
+let activeHunt: Hunt | null = null;
+let activeKind: 'xr' | 'flat' | null = null;
+let huntNotice = '';
+
+const EXIT_NOTICE: Partial<Record<ExitReason, string>> = {
+  hidden: '화면이 꺼지거나 다른 앱으로 가서 탐험을 멈췄어요. 다시 시작해 주세요.',
+  'xr-end': 'AR이 끝났어요. 다시 시작할 수 있어요.',
+  gl: '그래픽 오류로 AR을 멈췄어요. "시작"을 다시 누르면 화면을 둘러보는 방식으로 찾아요.',
+  error: '탐험을 계속하지 못했어요. 다시 시작해 주세요.',
+  'xr-denied': 'AR을 시작하지 못했어요. 이 기기에서는 화면을 둘러보며 찾아요. "둘러보며 찾기 시작"을 한 번 더 눌러 주세요.',
+  busy: '카메라·AR이 정리되는 중이에요. 잠시 뒤 다시 누르거나, 바로 하려면 "카메라 없이 시작"을 눌러요.',
+};
+
+function newHunt(pool: Item[], walk: boolean, kind: 'xr' | 'flat') {
+  activeHunt?.end('leave');
+  const hunt: Hunt = new Hunt({ store, pool, walk, kind, words: UNIT.words, onExit: (reason, extra) => onHuntExit(hunt, kind, reason, extra) });
+  activeHunt = hunt;
+  activeKind = kind;
+  return hunt;
+}
+
+function onHuntExit(hunt: Hunt, kind: 'xr' | 'flat', reason: ExitReason, extra?: string) {
+  if (activeHunt === hunt) {
+    activeHunt = null;
+    activeKind = null;
+  }
+  if (kind === 'xr' && reason === 'gl') webxrOff = true;
+  if (reason === 'reset') {
+    toast('선생님이 기록을 초기화했어요. 처음부터 다시 시작해요.', 6);
+    go('#/');
+    return;
+  }
+  if (reason === 'observe' && extra) {
+    go(`#/v/${extra}`);
+    return;
+  }
+  if (current.name !== 'hunt') return;
+  huntNotice = EXIT_NOTICE[reason] ?? '';
+  render();
+}
+
+/** A: WebXR. 클릭 처리 안에서 바로 세션을 요청한다(requestXRSession의 첫 대기 전에 requestSession 호출). */
+function startXR(pool: Item[], walk: boolean) {
+  const hunt = newHunt(pool, walk, 'xr');
+  requestXRSession({ requiredFeatures: ['dom-overlay'], optionalFeatures: ['hit-test', 'local-floor'], domOverlay: { root: hunt.root } }).then(
+    async (session) => {
+      // 기다리는 사이 화면을 떠났으면 늦게 열린 세션을 바로 닫는다(설계 10.11).
+      if (hunt.ended) return void endWithin(session);
+      // 모듈을 불러오는 사이 브라우저가 세션을 끝낼 수 있으므로 먼저 end를 듣는다.
+      let endedEarly = false;
+      const onEarlyEnd = () => (endedEarly = true);
+      session.addEventListener('end', onEarlyEnd, { once: true });
+      let mod: typeof import('./hunt/xr');
+      try {
+        mod = await import('./hunt/xr');
+      } catch (e) {
+        console.error(e);
+        session.removeEventListener('end', onEarlyEnd);
+        void endWithin(session);
+        return hunt.end(endedEarly ? 'xr-end' : 'error');
+      }
+      session.removeEventListener('end', onEarlyEnd);
+      if (endedEarly) return hunt.end('xr-end');
+      if (hunt.ended) return void endWithin(session);
+      // 기다리는 사이 세션이 이미 숨겨졌으면 붙이지 않는다(그 뒤 전이는 XRScene이 받는다).
+      if (session.visibilityState === 'hidden') {
+        void endWithin(session);
+        return hunt.end('hidden');
+      }
+      try {
+        hunt.attach(new mod.XRScene(session, hunt, walk));
+      } catch (e) {
+        console.error(e);
+        void endWithin(session);
+        hunt.end('gl');
+      }
+    },
+    (e) => {
+      console.error(e);
+      if (e instanceof MediaBusyError) return hunt.end('busy');
+      // 거절되면 이 페이지에서 A를 끄고, 학생이 한 번 더 눌러 B/C로(설계 10.2)
+      webxrOff = true;
+      hunt.end('xr-denied');
+    },
+  );
+}
+
+/** B/C: 클릭 처리 안에서 센서 권한과 카메라를 먼저 요청한다(대기 전에). */
+function startFlat(pool: Item[], camera: boolean) {
+  const DOE = (window as unknown as { DeviceOrientationEvent?: { requestPermission?: () => Promise<string> } }).DeviceOrientationEvent;
+  let permission: Promise<string> | null = null;
+  // "카메라 없이 시작"(C)은 센서를 쓰지 않으므로 권한도 묻지 않는다.
+  if (camera && typeof DOE?.requestPermission === 'function') {
+    try {
+      permission = Promise.resolve(DOE.requestPermission()).catch(() => 'denied');
+    } catch {
+      permission = Promise.resolve('denied');
+    }
+  }
+  const cam = camera && media.canUseCamera() ? getCamera(CAMERA_CONSTRAINTS) : null;
+  cam?.catch(() => {}); // 처리는 화면이 한다
+  const hunt = newHunt(pool, false, 'flat');
+  import('./hunt/flat').then(
+    ({ FlatScene }) => {
+      if (hunt.ended) return void cam?.then(stopStream, () => {});
+      hunt.attach(new FlatScene(hunt, { camera: cam, permission, noCamera: !camera }));
+    },
+    (e) => {
+      console.error(e);
+      cam?.then(stopStream, () => {});
+      hunt.end('error');
+    },
+  );
+}
+
+function huntScreen() {
+  const settings = huntSettings();
+  const lessons = [...new Set(UNIT.items.map((i) => i.lesson))];
+  // 저장한 적이 없으면 전체, 저장했으면 그대로(빈 범위면 시작 비활성)
+  const chosen = new Set(Array.isArray(settings.lessons) ? settings.lessons.filter((l) => lessons.includes(l)) : lessons);
+  const walkAllowed = !!settings.walkAllowed;
+  let walk = walkAllowed && !!settings.walk;
+  const notice = huntNotice;
+  huntNotice = '';
+
+  const pool = () => UNIT.items.filter((i) => chosen.has(i.lesson));
+  const save = () => saveHuntSettings({ ...huntSettings(), lessons: [...chosen], walk });
+
+  const boxes = el('div', { class: 'lessons' });
+  for (const lesson of lessons) {
+    const items = UNIT.items.filter((i) => i.lesson === lesson);
+    const got = items.filter((i) => store.record(i.id).collected).length;
+    const box = el('input', { type: 'checkbox', checked: chosen.has(lesson) });
+    box.addEventListener('change', () => {
+      if (box.checked) chosen.add(lesson);
+      else chosen.delete(lesson);
+      save();
+      refresh();
+    });
+    boxes.append(el('label', { class: 'check' }, box, el('span', {}, lesson), el('span', { class: 'muted' }, ` ${got}/${items.length}`)));
+  }
+  const all = button('모두 고르기', () => {
+    for (const b of boxes.querySelectorAll('input')) b.checked = true;
+    for (const l of lessons) chosen.add(l);
+    save();
+    refresh();
+  }, 'small');
+
+  const modes = el('div', { class: 'stack' });
+  if (walkAllowed) {
+    const radio = (value: boolean, label: string, note: string) => {
+      const r = el('input', { type: 'radio', name: 'hunt-mode', checked: walk === value });
+      r.addEventListener('change', () => {
+        walk = value;
+        save();
+      });
+      return el('label', { class: 'check' }, r, el('span', {}, el('strong', {}, label), el('br'), el('span', { class: 'muted' }, note)));
+    };
+    modes.append(
+      el('h2', {}, '찾는 방법'),
+      radio(false, '제자리에서 둘러보며 찾기', '자기 자리에서 몸을 돌려 찾아요.'),
+      radio(true, '걸어 다니며 찾기', '선생님이 허용한 구역에서만. 이동할 때는 화면을 내리고, 열기·문제는 멈춰서.'),
+    );
+  }
+
+  const status = el('p', { role: 'status', class: notice ? 'warn' : 'muted' }, notice);
+  const startButton = button('🔍 시작', () => onStart(), 'primary big');
+  const noCamButton = button('카메라 없이 시작', () => {
+    const p = pool();
+    if (!p.length) return;
+    save();
+    startFlat(p, false);
+  }, 'big');
+
+  function xrMode() {
+    return webxr === true && !webxrOff;
+  }
+
+  function refresh() {
+    const empty = !pool().length;
+    const busy = xrMode() && !media.canStartXR();
+    startButton.disabled = empty || webxr === null || busy;
+    startButton.textContent = webxr === null ? '확인하는 중…' : busy ? '준비 중…' : xrMode() ? '🔍 시작' : webxrOff ? '🔍 둘러보며 찾기 시작' : '🔍 시작';
+    noCamButton.disabled = empty;
+    if (empty) {
+      status.className = 'warn';
+      status.textContent = '찾을 범위를 하나 이상 골라요.';
+    } else if (status.textContent === '찾을 범위를 하나 이상 골라요.') {
+      status.className = 'muted';
+      status.textContent = '';
+    }
+  }
+
+  function onStart() {
+    const p = pool();
+    if (!p.length || webxr === null) return;
+    save();
+    if (xrMode()) {
+      if (!media.canStartXR()) return refresh();
+      startXR(p, walk);
+    } else startFlat(p, true);
+  }
+
+  const off = media.onChange(() => refresh());
+  leave = () => {
+    off();
+    activeHunt?.end('leave');
+  };
+  refreshAR = refresh;
+
+  screen(
+    topbar('역사 조각 찾기'),
+    el('h1', {}, '역사 조각 찾기'),
+    el('section', { class: 'panel stack' }, el('div', { class: 'row spread' }, el('h2', {}, '찾을 범위'), all), el('p', { class: 'muted' }, '선생님이 말한 차시를 골라요. 고른 차시의 조각만 나와요.'), boxes),
+    walkAllowed && el('section', { class: 'panel stack' }, modes),
+    el(
+      'div',
+      { class: 'panel look stack' },
+      el('strong', {}, '안전 약속'),
+      el('p', {}, walkAllowed ? '걸을 때는 천천히, 화면을 내리고 친구와 책상을 조심해요. 조각을 열고 문제를 풀 때는 멈춰 서요.' : '자기 자리에서 태블릿을 두 손으로 들고 몸을 천천히 돌려요. 걸어 다니지 않아요.'),
+    ),
+    status,
+    el('div', { class: 'stack' }, startButton, noCamButton),
+    el('p', { class: 'muted' }, '카메라 권한을 물으면 "허용"을 눌러요. 카메라 없이도 화면을 밀어서 찾을 수 있어요.'),
+  );
+  refresh();
+}
+
+function walkSection() {
+  const s = huntSettings();
+  const box = el('input', { type: 'checkbox', checked: !!s.walkAllowed });
+  box.addEventListener('change', () => {
+    saveHuntSettings({ ...huntSettings(), walkAllowed: box.checked, walk: box.checked ? huntSettings().walk : false });
+    toast(box.checked ? '이 기기에서 걸어 다니며 찾기를 고를 수 있어요.' : '이 기기는 제자리에서만 찾아요.');
+  });
+  return el(
+    'section',
+    { class: 'panel stack' },
+    el('h2', {}, '탐험 설정(이 기기)'),
+    el('label', { class: 'check' }, box, el('span', {}, '이 기기에서 걸어 다니며 찾기 허용')),
+    el('p', { class: 'muted' }, '기본은 꺼짐(제자리에서 둘러보며 찾기). 통로를 확보한 활동 구역에서 소그룹으로 운영할 때만 켜 주세요. AR(WebXR)이 되는 기기에서만 동작해요.'),
+  );
+}
+
+// ---------- 카드 찾기(메뉴에서는 뺐지만 예전 카드 링크를 위해 남김) ----------
 function openCard(id: string): boolean {
   const l = lookup(id);
   if (l.kind === 'missing') {
@@ -337,8 +608,9 @@ function observe(id: string) {
     // Scene Viewer는 인터넷 주소에서 모델을 다시 받는다(iOS Quick Look은 기기에서 만든다).
     const needsNet = fb && !isIOS && !navigator.onLine;
     arButton.hidden = !(xr || fb) || failed;
-    arButton.disabled = needsNet || arBusy;
-    arButton.textContent = xr ? '🪑 책상 위에 놓아 보기' : webxrOff ? '🪑 다른 방식으로 놓아 보기' : '🪑 책상 위에 놓아 보기';
+    const locked = !media.canStartXR();
+    arButton.disabled = needsNet || arBusy || locked;
+    arButton.textContent = locked && !arBusy ? '준비 중…' : xr ? '🪑 책상 위에 놓아 보기' : webxrOff ? '🪑 다른 방식으로 놓아 보기' : '🪑 책상 위에 놓아 보기';
     if (needsNet) {
       arNote.textContent = '이 방식의 AR은 인터넷이 필요해요. 3D로 돌려 보며 관찰해 주세요.';
       arNote.hidden = false;
@@ -351,8 +623,10 @@ function observe(id: string) {
   const poll = window.setInterval(() => refreshAR?.(), 1500);
   // 이 화면을 떠나면 준비 중인 AR 세션도 취소한다.
   const arAbort = new AbortController();
+  const offMedia = media.onChange(() => refreshAR?.());
 
   leave = () => {
+    offMedia();
     arAbort.abort();
     v.removeEventListener('load', onLoad);
     v.removeEventListener('error', onError);
@@ -378,6 +652,11 @@ function observe(id: string) {
   function startAR(target: Item) {
     if (arBusy) return;
     const xr = webxr === true && !webxrOff;
+    // WebXR이든 Scene Viewer·Quick Look이든 카메라·AR이 정리되는 중이면 열지 않는다(설계 10.13).
+    if (!media.canStartXR()) {
+      toast('카메라·AR이 정리되는 중이에요. 잠시 뒤 다시 눌러 주세요.', 4);
+      return;
+    }
     if (!xr) {
       // 대체 AR(Scene Viewer·Quick Look). 학생이 누른 이 클릭에서 바로 연다.
       Promise.resolve()
@@ -397,6 +676,10 @@ function observe(id: string) {
     runAR({ name: target.name, modelUrl: modelUrl(target.id), replica: target.replica }, arAbort.signal)
       .catch((e) => {
         console.error(e);
+        if (e instanceof MediaBusyError) {
+          toast('카메라·AR이 정리되는 중이에요. 잠시 뒤 다시 눌러 주세요.', 4);
+          return;
+        }
         webxrOff = true;
         const denied = e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
         if (v.canActivateAR) toast(denied ? 'AR을 시작하지 못했어요. 카메라 권한을 확인하거나, 버튼을 다시 눌러 다른 방식으로 열어 보세요.' : '이 기기에서는 다른 방식의 AR로 열어요. 버튼을 한 번 더 눌러 주세요.', 6);
@@ -490,7 +773,7 @@ function showResult(item: Item, explain: string, fresh: boolean) {
       el('p', { class: 'muted' }, item.summary),
       el('p', { class: 'muted' }, `교과서 ${item.pages}쪽`),
     ),
-    el('div', { class: 'row' }, button('📷 다음 카드 찾기', () => go('#/scan'), 'primary big'), button('도감 보기', () => go('#/dex'), 'big')),
+    el('div', { class: 'row' }, button('🔍 역사 조각 찾기', () => go('#/hunt'), 'primary big'), button('도감 보기', () => go('#/dex'), 'big')),
   );
 }
 
@@ -503,7 +786,7 @@ function dex() {
     grid.append(
       got
         ? el('button', { type: 'button', on: { click: () => go(`#/d/${item.id}`) } }, el('img', { src: imageUrl(item.id), alt: '' }), `${item.id} ${item.name}`)
-        : el('button', { type: 'button', class: 'locked', on: { click: () => toast(`${item.id}번 카드를 찾아 ${UNIT.words.collect}를 해 보세요.`) } }, el('img', { src: silhouetteUrl(item.id), alt: '' }), `${item.id} ???`),
+        : el('button', { type: 'button', class: 'locked', on: { click: () => toast(`"역사 조각 찾기"에서 이 조각을 찾아 ${UNIT.words.collect}를 해 보세요.`) } }, el('img', { src: silhouetteUrl(item.id), alt: '' }), `${item.id} ???`),
     );
   }
   screen(topbar(UNIT.words.dex), el('h1', {}, `${UNIT.words.dex} ${s.collected} / ${UNIT.items.length}`), grid);
@@ -689,7 +972,8 @@ function teacher() {
     topbar('선생님'),
     el('h1', {}, '선생님 화면'),
     update,
-    el('section', { class: 'panel stack' }, el('h2', {}, '인쇄'), el('div', { class: 'row' }, link(`${UNIT.id}단원 QR 카드 인쇄`, `#/print/${UNIT.id}`), link('종이 문제지 인쇄(오프라인 대비)', `#/paper/${UNIT.id}`))),
+    walkSection(),
+    el('section', { class: 'panel stack' }, el('h2', {}, '인쇄'), el('div', { class: 'row' }, link('종이 문제지 인쇄(오프라인 대비)', `#/paper/${UNIT.id}`))),
     el('section', { class: 'panel stack' }, el('h2', {}, '미리 받기'), preButton, pre),
     el(
       'section',
@@ -698,9 +982,11 @@ function teacher() {
       el(
         'ul',
         {},
-        el('li', {}, '첫 수업: 서로 다른 카드 4종을 모둠 수만큼 인쇄해 모둠마다 시작 구역을 다르게 해요. 학생당 목표는 3개예요.'),
-        el('li', {}, '40분: 안내·시연 5분, 활동 20분, 정리 10분, 문제 대응 5분.'),
-        el('li', {}, '이동할 때는 화면을 내리고, 카드 읽기·관찰·문제는 책상에서 멈춰서 해요.'),
+        el('li', {}, '기본은 "제자리에서 둘러보며 찾기"예요. 학생은 자기 자리에서 태블릿을 들고 몸을 돌려 조각을 찾아요.'),
+        el('li', {}, '걸어 다니며 찾기는 통로를 확보한 구역에서 소그룹으로만 써요(가방은 책상 밑). 이동할 때는 화면을 내리고, 조각 열기·문제는 멈춰서 해요.'),
+        el('li', {}, '시작 화면에서 "찾을 범위"를 오늘 배운 차시로 골라 주세요(말로 안내).'),
+        el('li', {}, '한 판은 10~15분이 알맞아요. 태블릿이 뜨거워지면 쉬게 해 주세요.'),
+        el('li', {}, '40분: 안내·시연 5분, 탐험 15분, 도감·관찰 10분, 정리 10분.'),
         el('li', {}, '기기 번호를 학생에게 고정해 주세요. 기록은 기기(브라우저)에 저장돼요.'),
         el('li', {}, '마무리: 학생이 "오늘의 기록"을 띄우면 많이 틀린 내용을 함께 정리해요.'),
       ),
@@ -768,7 +1054,17 @@ function pinGate() {
 // ---------- 시작 ----------
 window.addEventListener('hashchange', render);
 // 페이지를 떠날 때(다른 앱, 탭 닫기, 뒤로 가기 캐시) 카메라를 반드시 끈다.
-window.addEventListener('pagehide', () => stopScanner());
+window.addEventListener('pagehide', () => {
+  stopScanner();
+  activeHunt?.end('hidden');
+});
+// 탐험 B·C: 화면이 숨겨지면 끝낸다(카메라를 끔). A는 브라우저가 XR 세션을 끝내므로 세션 end로 처리한다.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden' || !activeHunt) return;
+  // B·C는 끝낸다(카메라를 끔). A는 세션 요청을 기다리는 중일 때만 여기서 취소하고(늦게 승인되면 바로 end),
+  // 세션이 열린 뒤에는 XR 세션의 end·visibilitychange로 처리한다.
+  if (activeKind === 'flat' || !activeHunt.attached) activeHunt.end('hidden');
+});
 window.addEventListener('pageshow', (e) => {
   if (e.persisted && current.name === 'scan') render();
 });

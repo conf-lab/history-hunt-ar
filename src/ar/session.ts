@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { endWithin, requestXRSession } from '../media';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -33,11 +34,6 @@ export interface ARTarget {
 
 let active = false;
 
-/** session.end()가 끝나지 않아도 ms 뒤에는 넘어간다(AR 버튼이 잠긴 채 남지 않게). */
-function endWithin(session: XRSession, ms = 3000): Promise<void> {
-  return Promise.race([session.end().catch(() => {}), new Promise<void>((r) => setTimeout(r, ms))]);
-}
-
 /**
  * 버튼을 누른 처리 안에서 바로 불러야 한다(브라우저가 사용자 동작을 요구).
  * 사용자가 끝내면 정상 종료하고, 세션을 시작하지 못하면 원래 오류를 던진다.
@@ -47,7 +43,7 @@ export async function runAR(target: ARTarget, signal?: AbortSignal): Promise<voi
   active = true;
   try {
     const ui = $('ar-ui');
-    const session = await navigator.xr!.requestSession('immersive-ar', {
+    const session = await requestXRSession({
       requiredFeatures: ['dom-overlay'],
       optionalFeatures: ['hit-test', 'local-floor'],
       domOverlay: { root: ui },

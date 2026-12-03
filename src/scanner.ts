@@ -5,6 +5,8 @@
  * - BarcodeDetector(qr_code)가 실제로 동작하면 쓰고, 아니면 jsQR을 불러 쓴다.
  */
 
+import { getCamera, MediaBusyError } from './media';
+
 type Detect = (video: HTMLVideoElement) => Promise<string | null>;
 
 let generation = 0;
@@ -83,9 +85,10 @@ export async function startScanner(video: HTMLVideoElement, handlers: ScanHandle
   }
   let s: MediaStream;
   try {
-    s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    s = await getCamera({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
   } catch (e) {
     if (my !== generation) return;
+    if (e instanceof MediaBusyError) return handlers.onError('failed');
     const name = (e as DOMException)?.name;
     handlers.onError(name === 'NotAllowedError' || name === 'SecurityError' ? 'denied' : name === 'NotFoundError' || name === 'OverconstrainedError' ? 'nocamera' : 'failed');
     return;
